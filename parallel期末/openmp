@@ -1,0 +1,188 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <omp.h>
+#include <arm_neon.h>
+#include <sys/time.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    int n;
+    float *data;
+} Matrix;
+
+Matrix original;
+Matrix result;
+
+// 初始化矩阵
+void init_matrix(Matrix *mat, int n, unsigned int seed) {
+    mat->n = n;
+    posix_memalign((void**)&mat->data, 16, n * n * sizeof(float));
+    
+    srand(seed);
+    for (int i = 0; i < n * n; i++) {
+        mat->data[i] = (float)(rand() % 100) / 10.0f;
+    }
+}
+
+// 复制矩阵
+void copy_matrix(Matrix *dest, Matrix *src) {
+    dest->n = src->n;
+    posix_memalign((void**)&dest->data, 16, src->n * src->n * sizeof(float));
+    memcpy(dest->data, src->data, src->n * src->n * sizeof(float));
+}
+
+// 释放矩阵
+void free_matrix(Matrix *mat) {
+    if (mat->data) {
+        free(mat->data);
+        mat->data = NULL;
+    }
+}
+
+
+// OpenMP 自动向量化版本
+void gauss_openmp_auto(Matrix *mat) {
+    int n = mat->n;
+    float *A = mat->data;
+    int num_threads = 4;  // 固定4线程
+    
+    omp_set_num_threads(num_threads);
+    
+    for (int k = 0; k < n - 1; k++) {
+        float pivot = A[k * n + k];
+        if (fabs(pivot) < 1e-6) continue;
+        
+        #pragma omp parallel for schedule(dynamic)
+        for (int i = k + 1; i < n; i++) {
+            float factor = A[i * n + k] / pivot;
+            
+            #pragma omp simd
+            for (int j = k + 1; j < n; j++) {
+                A[i * n + j] -= factor * A[k * n + j];
+            }
+            
+            A[i * n + k] = 0.0f;
+        }
+    }
+}
+
+// 显式NEON优化的OpenMP版本
+void gauss_openmp_neon(Matrix *mat) {
+    int n = mat->n;
+    float *A = mat->data;
+    int num_threads = 4;  // 固定4线程
+    
+    omp_set_num_threads(num_threads);
+    
+    for (int k = 0; k < n - 1; k++) {
+        float pivot = A[k * n + k];
+        if (fabs(pivot) < 1e-6) continue;
+        
+        #pragma omp parallel for schedule(dynamic)
+        for (int i = k + 1; i < n; i++) {
+            float factor = A[i * n + k] / pivot;
+            
+            // 显式NEON向量化
+            float32x4_t v_factor = vdupq_n_f32(factor);
+            int j;
+            
+            for (j = k + 1; j + 3 < n; j += 4) {
+                float32x4_t v_row_i = vld1q_f32(&A[i * n + j]);
+                float32x4_t v_row_k = vld1q_f32(&A[k * n + j]);
+                v_row_i = vsubq_f32(v_row_i, vmulq_f32(v_factor, v_row_k));
+                vst1q_f32(&A[i * n + j], v_row_i);
+            }
+            
+            for (; j < n; j++) {
+                A[i * n + j] -= factor * A[k * n + j];
+            }
+            
+            A[i * n + k] = 0.0f;
+        }
+    }
+}
+
+// 串行标量版本（用于对比）
+void gauss_serial_scalar(Matrix *mat) {
+    int n = mat->n;
+    float *A = mat->data;
+    
+    for (int k = 0; k < n - 1; k++) {
+        float pivot = A[k * n + k];
+        if (fabs(pivot) < 1e-6) continue;
+        
+        for (int i = k + 1; i < n; i++) {
+            float factor = A[i * n + k] / pivot;
+            for (int j = k + 1; j < n; j++) {
+                A[i * n + j] -= factor * A[k * n + j];
+            }
+            A[i * n + k] = 0.0f;
+        }
+    }
+}
+
+// 获取时间（毫秒）
+double get_time_ms() {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0;
+}
+
+int main(int argc, char *argv[]) {
+    // 固定参数：矩阵大小128，线程数4
+    int n = 256;
+    int use_neon = 1;
+    unsigned int seed = 12345;
+    
+    printf("\n=== OpenMP ===\n");
+    printf("Matrix size: %d x %d \n", n, n);
+    printf("Number of threads: 4 \n");
+    
+    // 创建测试矩阵
+    init_matrix(&original, n, seed);
+    copy_matrix(&result, &original);
+    
+
+    
+    // 运行串行版本（用于对比）
+
+    Matrix serial_mat;
+    copy_matrix(&serial_mat, &original);
+    double start = get_time_ms();
+    gauss_serial_scalar(&serial_mat);
+    double serial_time = get_time_ms() - start;
+
+    
+    // 运行OpenMP并行版本
+    start = get_time_ms();
+    if (use_neon) {
+        gauss_openmp_neon(&result);
+    } else {
+        gauss_openmp_auto(&result);
+    }
+    double parallel_time = get_time_ms() - start;
+
+
+    
+
+
+    printf("   openmp neon: %.2f ms\n", parallel_time);
+    printf("   Speedup:       %.2fx\n", serial_time / parallel_time);
+    
+    
+    // 清理
+    free_matrix(&original);
+    free_matrix(&result);
+    free_matrix(&serial_mat);
+    
+    return 0;
+}
+
+#ifdef __cplusplus
+}
+#endif

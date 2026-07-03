@@ -1,0 +1,201 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <math.h>
+#include <arm_neon.h>
+#include <sys/time.h>
+
+typedef struct {
+    int n;
+    float *data;
+} Matrix;
+
+typedef struct {
+    int k;           // 当前消去行
+    int start_row;   // 起始行
+    int end_row;     // 结束行（不包含）
+    int n;           // 矩阵维度
+    float *A;        // 矩阵数据
+} ThreadArg;
+
+Matrix original;
+Matrix result;
+int num_threads = 4;  // 固定为4个线程
+
+// 初始化矩阵
+void init_matrix(Matrix *mat, int n, unsigned int seed) {
+    mat->n = n;
+    posix_memalign((void**)&mat->data, 16, n * n * sizeof(float));
+    
+    srand(seed);
+    for (int i = 0; i < n * n; i++) {
+        mat->data[i] = (float)(rand() % 100) / 10.0f;
+    }
+}
+
+// 复制矩阵
+void copy_matrix(Matrix *dest, Matrix *src) {
+    dest->n = src->n;
+    posix_memalign((void**)&dest->data, 16, src->n * src->n * sizeof(float));
+    memcpy(dest->data, src->data, src->n * src->n * sizeof(float));
+}
+
+// 释放矩阵
+void free_matrix(Matrix *mat) {
+    if (mat->data) {
+        free(mat->data);
+        mat->data = NULL;
+    }
+}
+
+// 线程工作函数
+void *thread_worker(void *arg) {
+    ThreadArg *ta = (ThreadArg*)arg;
+    int k = ta->k;
+    int start = ta->start_row;
+    int end = ta->end_row;
+    int n = ta->n;
+    float *A = ta->A;
+    
+    float pivot = A[k * n + k];
+    if (fabs(pivot) < 1e-6) {
+        return NULL;
+    }
+    
+    for (int i = start; i < end; i++) {
+        float factor = A[i * n + k] / pivot;
+        
+        // NEON向量化
+        float32x4_t v_factor = vdupq_n_f32(factor);
+        int j;
+        
+        // 处理主循环，一次4个元素
+        for (j = k + 1; j + 3 < n; j += 4) {
+            float32x4_t v_row_i = vld1q_f32(&A[i * n + j]);
+            float32x4_t v_row_k = vld1q_f32(&A[k * n + j]);
+            v_row_i = vsubq_f32(v_row_i, vmulq_f32(v_factor, v_row_k));
+            vst1q_f32(&A[i * n + j], v_row_i);
+        }
+        
+        // 处理剩余元素
+        for (; j < n; j++) {
+            A[i * n + j] -= factor * A[k * n + j];
+        }
+        
+        // 设置下三角元素为0
+        A[i * n + k] = 0.0f;
+    }
+    
+    return NULL;
+}
+
+// Pthread + NEON 高斯消去
+void gauss_pthread_neon(Matrix *mat, int num_threads) {
+    int n = mat->n;
+    float *A = mat->data;
+    
+    pthread_t *threads = (pthread_t*)malloc(num_threads * sizeof(pthread_t));
+    ThreadArg *args = (ThreadArg*)malloc(num_threads * sizeof(ThreadArg));
+    
+    if (threads == NULL || args == NULL) {
+        printf("Memory allocation failed!\n");
+        exit(1);
+    }
+    
+    for (int k = 0; k < n - 1; k++) {
+        int remaining_rows = n - k - 1;
+        if (remaining_rows <= 0) break;
+        
+        // 动态分配行给线程
+        int rows_per_thread = remaining_rows / num_threads;
+        int remainder = remaining_rows % num_threads;
+        int current_row = k + 1;
+        
+        for (int t = 0; t < num_threads; t++) {
+            args[t].k = k;
+            args[t].start_row = current_row;
+            int end_row = current_row + rows_per_thread + (t < remainder ? 1 : 0);
+            args[t].end_row = end_row;
+            args[t].n = n;
+            args[t].A = A;
+            
+            pthread_create(&threads[t], NULL, thread_worker, &args[t]);
+            current_row = end_row;
+        }
+        
+        // 等待所有线程完成
+        for (int t = 0; t < num_threads; t++) {
+            pthread_join(threads[t], NULL);
+        }
+    }
+    
+    free(threads);
+    free(args);
+}
+
+// 串行标量版本（用于对比）
+void gauss_serial_scalar(Matrix *mat) {
+    int n = mat->n;
+    float *A = mat->data;
+    
+    for (int k = 0; k < n - 1; k++) {
+        float pivot = A[k * n + k];
+        if (fabs(pivot) < 1e-6) continue;
+        
+        for (int i = k + 1; i < n; i++) {
+            float factor = A[i * n + k] / pivot;
+            for (int j = k + 1; j < n; j++) {
+                A[i * n + j] -= factor * A[k * n + j];
+            }
+            A[i * n + k] = 0.0f;
+        }
+    }
+}
+
+// 获取时间（毫秒）
+double get_time_ms() {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0;
+}
+
+int main(int argc, char *argv[]) {
+    int n = 1024;  // 固定矩阵规模为128
+    unsigned int seed = 12345;
+    num_threads = 8;  // 固定线程数为4
+    
+    printf("\n=== Pthread + NEON ===\n");
+    printf("Matrix size: %d x %d\n", n, n);
+    printf("Number of threads: %d\n", num_threads);
+
+    
+    // 创建测试矩阵
+    init_matrix(&original, n, seed);
+    copy_matrix(&result, &original);
+    
+    // 运行串行版本（用于对比）
+    Matrix serial_mat;
+    copy_matrix(&serial_mat, &original);
+    double start = get_time_ms();
+    gauss_serial_scalar(&serial_mat);
+    double serial_time = get_time_ms() - start;
+    
+    // 运行并行版本
+    start = get_time_ms();
+    gauss_pthread_neon(&result, num_threads);
+    double parallel_time = get_time_ms() - start;
+    printf("   Time: %.2f ms\n", parallel_time);
+
+    
+    // 性能总结
+    printf("   Pthread neon: %.2f ms\n", parallel_time);
+    printf("   Speedup:       %.2fx\n", serial_time / parallel_time);
+    
+    // 清理
+    free_matrix(&original);
+    free_matrix(&result);
+    free_matrix(&serial_mat);
+    
+    return 0;
+}

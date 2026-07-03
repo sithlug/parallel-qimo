@@ -1,0 +1,389 @@
+#define _CRT_SECURE_NO_WARNINGS
+
+#include <iostream>
+#include <iomanip>
+#include <vector>
+#include <cmath>
+#include <algorithm>
+#include <cstring>
+#include <chrono>
+#include <thread>
+#include <cstdint>
+
+#include <emmintrin.h>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+using namespace std;
+
+class GrobnerElimination {
+public:
+    struct BooleanMatrix {
+        int n;
+        int words_per_row;
+        vector<uint64_t> data;
+
+        BooleanMatrix() : n(0), words_per_row(0) {}
+
+        BooleanMatrix(int n_) : n(n_) {
+            words_per_row = (n + 63) / 64;
+            data.resize(n * words_per_row, 0);
+        }
+
+        inline void set(int i, int j, bool val) {
+            int word_idx = j / 64;
+            int bit_idx = j % 64;
+            if (val) {
+                data[i * words_per_row + word_idx] |= (1ULL << bit_idx);
+            }
+            else {
+                data[i * words_per_row + word_idx] &= ~(1ULL << bit_idx);
+            }
+        }
+
+        inline bool get(int i, int j) const {
+            int word_idx = j / 64;
+            int bit_idx = j % 64;
+            return (data[i * words_per_row + word_idx] >> bit_idx) & 1ULL;
+        }
+
+        inline void xor_row(int dst, int src) {
+            for (int w = 0; w < words_per_row; w++) {
+                data[dst * words_per_row + w] ^= data[src * words_per_row + w];
+            }
+        }
+
+        inline void xor_row_sse(int dst, int src) {
+            int w = 0;
+            for (; w + 1 < words_per_row; w += 2) {
+                __m128i dst_vec = _mm_loadu_si128(
+                    (__m128i*) & data[dst * words_per_row + w]);
+                __m128i src_vec = _mm_loadu_si128(
+                    (__m128i*) & data[src * words_per_row + w]);
+                __m128i res = _mm_xor_si128(dst_vec, src_vec);
+                _mm_storeu_si128(
+                    (__m128i*) & data[dst * words_per_row + w], res);
+            }
+            for (; w < words_per_row; w++) {
+                data[dst * words_per_row + w] ^= data[src * words_per_row + w];
+            }
+        }
+
+        inline void swap_rows(int i, int j) {
+            if (i == j) return;
+            for (int w = 0; w < words_per_row; w++) {
+                swap(data[i * words_per_row + w], data[j * words_per_row + w]);
+            }
+        }
+
+        BooleanMatrix clone() const {
+            BooleanMatrix copy(n);
+            copy.data = data;
+            return copy;
+        }
+    };
+
+    static vector<int> solve_serial(BooleanMatrix& A, vector<int>& b) {
+        int N = A.n;
+        vector<int> X(N, 0);
+        vector<int> pivot_cols;
+        pivot_cols.reserve(N);
+
+        for (int col = 0; col < N; col++) {
+            int pivot_row = -1;
+            for (int row = (int)pivot_cols.size(); row < N; row++) {
+                if (A.get(row, col)) {
+                    pivot_row = row;
+                    break;
+                }
+            }
+
+            if (pivot_row == -1) continue;
+
+            int current_row = (int)pivot_cols.size();
+            if (pivot_row != current_row) {
+                A.swap_rows(current_row, pivot_row);
+                swap(b[current_row], b[pivot_row]);
+            }
+
+            pivot_cols.push_back(col);
+
+            for (int row = 0; row < N; row++) {
+                if (row != current_row && A.get(row, col)) {
+                    A.xor_row(row, current_row);
+                    b[row] ^= b[current_row];
+                }
+            }
+        }
+
+        for (int i = 0; i < (int)pivot_cols.size(); i++) {
+            X[pivot_cols[i]] = b[i];
+        }
+
+        return X;
+    }
+
+    static vector<int> solve_sse(BooleanMatrix& A, vector<int>& b) {
+        int N = A.n;
+        vector<int> X(N, 0);
+        vector<int> pivot_cols;
+        pivot_cols.reserve(N);
+
+        for (int col = 0; col < N; col++) {
+            int pivot_row = -1;
+            for (int row = (int)pivot_cols.size(); row < N; row++) {
+                if (A.get(row, col)) {
+                    pivot_row = row;
+                    break;
+                }
+            }
+
+            if (pivot_row == -1) continue;
+
+            int current_row = (int)pivot_cols.size();
+            if (pivot_row != current_row) {
+                A.swap_rows(current_row, pivot_row);
+                swap(b[current_row], b[pivot_row]);
+            }
+
+            pivot_cols.push_back(col);
+
+            for (int row = 0; row < N; row++) {
+                if (row != current_row && A.get(row, col)) {
+                    A.xor_row_sse(row, current_row);
+                    b[row] ^= b[current_row];
+                }
+            }
+        }
+
+        for (int i = 0; i < (int)pivot_cols.size(); i++) {
+            X[pivot_cols[i]] = b[i];
+        }
+        return X;
+    }
+
+    static vector<int> solve_openmp(BooleanMatrix& A, vector<int>& b, int num_threads) {
+#ifdef _OPENMP
+        omp_set_num_threads(num_threads);
+#endif
+
+        int N = A.n;
+        vector<int> X(N, 0);
+        vector<int> pivot_cols;
+        pivot_cols.reserve(N);
+
+        for (int col = 0; col < N; col++) {
+            int pivot_row = -1;
+            for (int row = (int)pivot_cols.size(); row < N; row++) {
+                if (A.get(row, col)) {
+                    pivot_row = row;
+                    break;
+                }
+            }
+
+            if (pivot_row == -1) continue;
+
+            int current_row = (int)pivot_cols.size();
+            if (pivot_row != current_row) {
+                A.swap_rows(current_row, pivot_row);
+                swap(b[current_row], b[pivot_row]);
+            }
+
+            pivot_cols.push_back(col);
+
+#pragma omp parallel for schedule(static)
+            for (int row = 0; row < N; row++) {
+                if (row != current_row && A.get(row, col)) {
+                    A.xor_row(row, current_row);
+                    b[row] ^= b[current_row];
+                }
+            }
+        }
+
+        for (int i = 0; i < (int)pivot_cols.size(); i++) {
+            X[pivot_cols[i]] = b[i];
+        }
+        return X;
+    }
+
+    static vector<int> solve_openmp_sse(BooleanMatrix& A, vector<int>& b, int num_threads) {
+#ifdef _OPENMP
+        omp_set_num_threads(num_threads);
+#endif
+
+        int N = A.n;
+        vector<int> X(N, 0);
+        vector<int> pivot_cols;
+        pivot_cols.reserve(N);
+
+        for (int col = 0; col < N; col++) {
+            int pivot_row = -1;
+            for (int row = (int)pivot_cols.size(); row < N; row++) {
+                if (A.get(row, col)) {
+                    pivot_row = row;
+                    break;
+                }
+            }
+
+            if (pivot_row == -1) continue;
+
+            int current_row = (int)pivot_cols.size();
+            if (pivot_row != current_row) {
+                A.swap_rows(current_row, pivot_row);
+                swap(b[current_row], b[pivot_row]);
+            }
+
+            pivot_cols.push_back(col);
+
+#pragma omp parallel for schedule(static)
+            for (int row = 0; row < N; row++) {
+                if (row != current_row && A.get(row, col)) {
+                    A.xor_row_sse(row, current_row);
+                    b[row] ^= b[current_row];
+                }
+            }
+        }
+
+        for (int i = 0; i < (int)pivot_cols.size(); i++) {
+            X[pivot_cols[i]] = b[i];
+        }
+        return X;
+    }
+
+    static bool verify_solution(const BooleanMatrix& A, const vector<int>& b,
+        const vector<int>& X) {
+        int N = A.n;
+        for (int i = 0; i < N; i++) {
+            int sum = 0;
+            for (int j = 0; j < N; j++) {
+                if (A.get(i, j) && X[j]) sum ^= 1;
+            }
+            if (sum != b[i]) return false;
+        }
+        return true;
+    }
+
+    static void generate_nonsingular(BooleanMatrix& A, vector<int>& b, int N) {
+        A = BooleanMatrix(N);
+        b.resize(N);
+
+        for (int i = 0; i < N; i++) {
+            A.set(i, i, 1);
+            for (int j = 0; j < i; j++) {
+                A.set(i, j, (i + j) % 2);
+            }
+        }
+        srand(42);
+        for (int i = 0; i < N * 2; i++) {
+            int r1 = rand() % N;
+            int r2 = rand() % N;
+            if (r1 != r2) {
+                A.xor_row(r1, r2);
+            }
+        }
+
+        vector<int> true_X(N);
+        for (int i = 0; i < N; i++) {
+            true_X[i] = rand() % 2;
+        }
+
+        for (int i = 0; i < N; i++) {
+            int sum = 0;
+            for (int j = 0; j < N; j++) {
+                if (A.get(i, j) && true_X[j]) sum ^= 1;
+            }
+            b[i] = sum;
+        }
+    }
+};
+
+class PerformanceTest {
+public:
+    static void run_tests() {
+        cout << "  Grobner Algorithm Parallel Optimization Test\n";
+
+        vector<int> sizes = { 512, 1024, 2048 };
+
+        for (int N : sizes) {
+            cout << "\n" << string(80, '-') << "\n";
+            cout << "  Matrix Size: " << N << " x " << N << "\n";
+            cout << left << setw(35) << "Algorithm"
+                << setw(15) << "Time(s)"
+                << setw(12) << "Speedup\n";
+
+            GrobnerElimination::BooleanMatrix A;
+            vector<int> b;
+            GrobnerElimination::generate_nonsingular(A, b, N);
+
+            double serial_time = 0.0;
+            vector<tuple<string, double, double, bool>> results;
+
+            {
+                auto A_copy = A.clone();
+                auto b_copy = b;
+                auto start = chrono::high_resolution_clock::now();
+                auto X = GrobnerElimination::solve_serial(A_copy, b_copy);
+                auto end = chrono::high_resolution_clock::now();
+                double t = chrono::duration<double>(end - start).count();
+                serial_time = t;
+                bool ok = GrobnerElimination::verify_solution(A, b, X);
+                results.push_back({ "Serial Grobner", t, 1.0, ok });
+            }
+            {
+                auto A_copy = A.clone();
+                auto b_copy = b;
+                auto start = chrono::high_resolution_clock::now();
+                auto X = GrobnerElimination::solve_sse(A_copy, b_copy);
+                auto end = chrono::high_resolution_clock::now();
+                double t = chrono::duration<double>(end - start).count();
+                bool ok = GrobnerElimination::verify_solution(A, b, X);
+                results.push_back({ "Grobner + SSE", t, serial_time / t, ok });
+            }
+
+            {
+                auto A_copy = A.clone();
+                auto b_copy = b;
+                int num_threads = 4;
+                auto start = chrono::high_resolution_clock::now();
+                auto X = GrobnerElimination::solve_openmp(A_copy, b_copy, num_threads);
+                auto end = chrono::high_resolution_clock::now();
+                double t = chrono::duration<double>(end - start).count();
+                bool ok = GrobnerElimination::verify_solution(A, b, X);
+                results.push_back({ "Grobner + OpenMP (4 threads)", t, serial_time / t, ok });
+            }
+
+            {
+                auto A_copy = A.clone();
+                auto b_copy = b;
+                int num_threads = 4;
+                auto start = chrono::high_resolution_clock::now();
+                auto X = GrobnerElimination::solve_openmp_sse(A_copy, b_copy, num_threads);
+                auto end = chrono::high_resolution_clock::now();
+                double t = chrono::duration<double>(end - start).count();
+                bool ok = GrobnerElimination::verify_solution(A, b, X);
+                results.push_back({ "Grobner + SSE + OpenMP (4 threads)", t, serial_time / t, ok });
+            }
+
+            for (const auto& r : results) {
+                cout << left << setw(35) << get<0>(r)
+                    << setw(15) << fixed << setprecision(6) << get<1>(r)
+                    << setw(12) << fixed << setprecision(2) << get<2>(r)
+                    << "\n";
+            }
+        }
+    }
+};
+
+int main() {
+    try {
+        PerformanceTest::run_tests();
+    }
+    catch (const exception& e) {
+        cerr << "Error: " << e.what() << endl;
+        return 1;
+    }
+    cin.get();
+    return 0;
+}

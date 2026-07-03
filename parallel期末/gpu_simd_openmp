@@ -1,0 +1,178 @@
+/******************************************************************************
+ * gauss_hybrid_omp_simd_cuda.c
+ * 单进程融合 OpenMP + AVX SIMD + CUDA 的高斯消去（无第三方库依赖）
+ * 输出 256, 512, 1024, 2048 四种规模的运行时间（无残差）
+ * 编译示例：
+ *   nvcc -Xcompiler -fopenmp -arch=sm_70 -O3 -o gauss gauss_hybrid_omp_simd_cuda.c
+ * 或 gcc：
+ *   gcc -fopenmp -mavx -O3 -o gauss gauss_hybrid_omp_simd_cuda.c -I/usr/local/cuda/include -L/usr/local/cuda/lib64 -lcudart
+ ******************************************************************************/
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include <string.h>
+#include <omp.h>
+#include <immintrin.h>
+#include <cuda_runtime.h>
+
+#define GPU_THRESHOLD  1024
+#define SIMD_WIDTH     8
+
+__global__ void row_update_kernel(float *A, float *b, const float *pivot_row,
+                                  float pivot_val, int N, int k, int start_row, int num_rows);
+
+void init_matrix(float *A, float *b, int N);
+void forward_elimination(float *A, float *b, int N);
+void backward_substitution(float *A, float *b, float *x, int N);
+
+static inline int should_use_gpu(int remaining_cols) {
+    static int gpu_count = -1;
+    if (gpu_count == -1) {
+        cudaError_t err = cudaGetDeviceCount(&gpu_count);
+        if (err != cudaSuccess) gpu_count = 0;
+    }
+    return (gpu_count > 0 && remaining_cols > GPU_THRESHOLD);
+}
+
+int main(int argc, char **argv) {
+    int test_sizes[] = {256, 512, 1024, 2048};
+    int num_tests = sizeof(test_sizes) / sizeof(test_sizes[0]);
+
+    printf("===== Gaussian Elimination with OpenMP + AVX + CUDA =====\n");
+    for (int t = 0; t < num_tests; ++t) {
+        int N = test_sizes[t];
+        float *A = (float*) malloc(N * N * sizeof(float));
+        float *b = (float*) malloc(N * sizeof(float));
+        float *x = (float*) malloc(N * sizeof(float));
+
+        init_matrix(A, b, N);
+
+        double t_start = omp_get_wtime();
+        forward_elimination(A, b, N);
+        backward_substitution(A, b, x, N);
+        double t_end = omp_get_wtime();
+
+        printf("N = %4d,  Time = %8.4f s\n", N, t_end - t_start);
+
+        free(A);
+        free(b);
+        free(x);
+    }
+
+    return 0;
+}
+
+void init_matrix(float *A, float *b, int N) {
+    srand(42);
+    #pragma omp parallel for
+    for (int i = 0; i < N; ++i) {
+        float sum = 0.0f;
+        for (int j = 0; j < N; ++j) {
+            A[i * N + j] = (float)(rand() % 1000) / 100.0f;
+            sum += fabsf(A[i * N + j]);
+        }
+        A[i * N + i] = sum + 1.0f;
+        b[i] = (float)(rand() % 1000) / 100.0f;
+    }
+}
+
+__global__ void row_update_kernel(float *A, float *b, const float *pivot_row,
+                                  float pivot_val, int N, int k, int start_row, int num_rows) {
+    int row_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row_idx >= num_rows) return;
+    int global_row = start_row + row_idx;
+    if (global_row <= k) return;
+
+    float factor = A[global_row * N + k] / pivot_val;
+    A[global_row * N + k] = 0.0f;
+
+    for (int j = k + 1 + threadIdx.y; j < N; j += blockDim.y) {
+        A[global_row * N + j] -= factor * pivot_row[j];
+    }
+
+    if (threadIdx.y == 0) b[global_row] -= factor * pivot_row[N];
+}
+
+void forward_elimination(float *A, float *b, int N) {
+    int gpu_count = 0;
+    cudaGetDeviceCount(&gpu_count);
+    float *d_A = NULL, *d_b = NULL, *d_pivot = NULL;
+    cudaStream_t stream = 0;
+
+    if (gpu_count > 0) {
+        cudaSetDevice(0);
+        cudaStreamCreate(&stream);
+        cudaMalloc(&d_A, N * N * sizeof(float));
+        cudaMalloc(&d_b, N * sizeof(float));
+        cudaMalloc(&d_pivot, N * sizeof(float));
+        cudaMemcpy(d_A, A, N * N * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_b, b, N * sizeof(float), cudaMemcpyHostToDevice);
+    }
+
+    float *pivot_row = (float*) malloc((N + 1) * sizeof(float));
+
+    for (int k = 0; k < N - 1; ++k) {
+        memcpy(pivot_row, &A[k * N], N * sizeof(float));
+        pivot_row[N] = b[k];
+
+        int use_gpu = should_use_gpu(N - k);
+
+        if (use_gpu && d_A) {
+            cudaMemcpyAsync(d_pivot, pivot_row, (N + 1) * sizeof(float),
+                            cudaMemcpyHostToDevice, stream);
+
+            int rows_to_update = N - (k + 1);
+            if (rows_to_update > 0) {
+                dim3 block(256, 1);
+                dim3 grid((rows_to_update + block.x - 1) / block.x, 1);
+                row_update_kernel<<<grid, block, 0, stream>>>(
+                    d_A, d_b, d_pivot, pivot_row[k], N, k, k + 1, rows_to_update);
+            }
+            cudaStreamSynchronize(stream);
+        } else {
+            float pivot = pivot_row[k];
+            #pragma omp parallel for schedule(static)
+            for (int i = k + 1; i < N; ++i) {
+                float factor = A[i * N + k] / pivot;
+                A[i * N + k] = 0.0f;
+
+                int j = k + 1;
+                #ifdef __AVX__
+                __m256 fac = _mm256_set1_ps(factor);
+                for (; j <= N - 8; j += 8) {
+                    __m256 p = _mm256_loadu_ps(&pivot_row[j]);
+                    __m256 a = _mm256_loadu_ps(&A[i * N + j]);
+                    a = _mm256_fnmadd_ps(fac, p, a);
+                    _mm256_storeu_ps(&A[i * N + j], a);
+                }
+                #endif
+                for (; j < N; ++j) {
+                    A[i * N + j] -= factor * pivot_row[j];
+                }
+                b[i] -= factor * pivot_row[N];
+            }
+        }
+    }
+
+    if (d_A) {
+        cudaMemcpy(A, d_A, N * N * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(b, d_b, N * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaStreamDestroy(stream);
+        cudaFree(d_A);
+        cudaFree(d_b);
+        cudaFree(d_pivot);
+    }
+    free(pivot_row);
+}
+
+void backward_substitution(float *A, float *b, float *x, int N) {
+    for (int i = N - 1; i >= 0; --i) {
+        float sum = b[i];
+        #pragma omp parallel for reduction(+:sum)
+        for (int j = i + 1; j < N; ++j) {
+            sum -= A[i * N + j] * x[j];
+        }
+        x[i] = sum / A[i * N + i];
+    }
+}

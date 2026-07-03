@@ -1,0 +1,669 @@
+#include <iostream>
+#include <stdlib.h>
+#include <Windows.h>
+#include <nmmintrin.h> 
+#include <immintrin.h> 
+
+using namespace std;
+
+const int N = 128;
+float m[N][N], x[N], b[N];
+float m_i[N][N];
+const int times = 10;
+
+
+void examples()
+{
+    for (int i = 0; i < N; i++)
+    {
+        for (int j = 0; j < i; j++)
+        {
+            m[i][j] = 0;
+        }
+        m[i][i] = 1.0;
+        for (int j = i + 1; j < N; j++)
+        {
+            m[i][j] = rand();
+        }
+    }
+    for (int k = 0; k < N; k++)
+    {
+        for (int i = k + 1; i < N; i++)
+        {
+            for (int j = 0; j < N; j++)
+            {
+                m[i][j] += m[k][j];
+            }
+        }
+    }
+}
+
+void RightHandSideExample()
+{
+    for (int i = 0; i < N; i++)
+    {
+        x[i] = rand() % 10;
+    }
+
+    for (int i = 0; i < N; i++)
+    {
+        b[i] = 0;
+        for (int j = 0; j < N; j++)
+        {
+            b[i] += m[i][j] * x[j];
+        }
+    }
+
+    for (int i = 0; i < N; i++)
+    {
+        x[i] = 0;
+    }
+}
+
+
+void SimpleGauss()
+{
+    // 消去过程
+    for (int k = 0; k < N; k++)
+    {
+        for (int j = k + 1; j < N; j++)
+        {
+            m[k][j] /= m[k][k]; 
+        }
+        m[k][k] = 1.0;
+        for (int i = k + 1; i < N; i++)
+        {
+            for (int j = k + 1; j < N; j++)
+            {
+                m[i][j] -= m[k][j] * m[i][k]; // 从第i行消去第k行
+            }
+            m[i][k] = 0;
+        }
+    }
+}
+
+
+
+// 对第一部分进行SSE并行化
+void parallelSSE1()
+{
+    __m128 tmp_kk, tmp_kj;
+    for (int k = 0; k < N; k++)
+    {
+        float tmp[4] = { m[k][k], m[k][k], m[k][k], m[k][k] };
+        tmp_kk = _mm_loadu_ps(tmp);
+        int num = k + 1;
+        for (int j = k + 1; j + 4 <= N; j += 4, num = j)
+        {
+            tmp_kj = _mm_loadu_ps(m[k] + j);
+            tmp_kj = _mm_div_ps(tmp_kj, tmp_kk);
+            _mm_storeu_ps(m[k] + j, tmp_kj);
+        }
+        for (int j = num; j < N; j++)
+        {
+            m[k][j] /= m[k][k];
+        }
+        m[k][k] = 1.0;
+        for (int i = k + 1; i < N; i++)
+        {
+            for (int j = k + 1; j < N; j++)
+            {
+                m[i][j] -= m[k][j] * m[i][k]; // 从第i行消去第k行
+            }
+            m[i][k] = 0;
+        }
+    }
+}
+
+// 对第二部分进行SSE并行化
+void parallelSSE2()
+{
+    __m128 tmp_ik, tmp_ij, tmp_kj;
+    for (int k = 0; k < N; k++)
+    {
+        for (int j = k + 1; j < N; j++)
+        {
+            m[k][j] /= m[k][k]; // 将第k行对角线元素变为1
+        }
+        m[k][k] = 1.0;
+        for (int i = k + 1; i < N; i++)
+        {
+            float tmp[4] = { m[i][k], m[i][k], m[i][k], m[i][k] };
+            tmp_ik = _mm_loadu_ps(tmp);
+            int num = k + 1;
+            for (int j = k + 1; j + 4 <= N; j += 4, num = j)
+            {
+                tmp_ij = _mm_loadu_ps(m[i] + j);
+                tmp_kj = _mm_loadu_ps(m[k] + j);
+                tmp_kj = _mm_mul_ps(tmp_kj, tmp_ik);
+                tmp_ij = _mm_sub_ps(tmp_ij, tmp_kj);
+                _mm_storeu_ps(m[i] + j, tmp_ij);
+            }
+            for (int j = num; j < N; j++)
+            {
+                m[i][j] -= m[k][j] * m[i][k];
+            }
+            m[i][k] = 0;
+        }
+    }
+}
+
+// 两个部分进行SSE并行化
+void parallelSSEAll()
+{
+    __m128 tmp_kk, tmp_kj, tmp_ik, tmp_ij;
+    for (int k = 0; k < N; k++)
+    {
+        float tmp1[4] = { m[k][k], m[k][k], m[k][k], m[k][k] };
+        tmp_kk = _mm_loadu_ps(tmp1);
+        int num1 = k + 1;
+        for (int j = k + 1; j + 4 <= N; j += 4, num1 = j)
+        {
+            tmp_kj = _mm_loadu_ps(m[k] + j);
+            tmp_kj = _mm_div_ps(tmp_kj, tmp_kk);
+            _mm_storeu_ps(m[k] + j, tmp_kj);
+        }
+        for (int j = num1; j < N; j++)
+        {
+            m[k][j] /= m[k][k];
+        }
+        m[k][k] = 1.0;
+        for (int i = k + 1; i < N; i++)
+        {
+            float tmp2[4] = { m[i][k], m[i][k], m[i][k], m[i][k] };
+            tmp_ik = _mm_loadu_ps(tmp2);
+            int num2 = k + 1;
+            for (int j = k + 1; j + 4 <= N; j += 4, num2 = j)
+            {
+                tmp_ij = _mm_loadu_ps(m[i] + j);
+                tmp_kj = _mm_loadu_ps(m[k] + j);
+                tmp_kj = _mm_mul_ps(tmp_kj, tmp_ik);
+                tmp_ij = _mm_sub_ps(tmp_ij, tmp_kj);
+                _mm_storeu_ps(m[i] + j, tmp_ij);
+            }
+            for (int j = num2; j < N; j++)
+            {
+                m[i][j] -= m[k][j] * m[i][k];
+            }
+            m[i][k] = 0;
+        }
+    }
+}
+
+// 对第一部分进行AVX并行化
+void parallelAVX1()
+{
+    __m256 tmp_kk, tmp_kj;
+    for (int k = 0; k < N; k++)
+    {
+        float tmp[8] = { m[k][k], m[k][k], m[k][k], m[k][k], m[k][k], m[k][k], m[k][k], m[k][k] };
+        tmp_kk = _mm256_loadu_ps(tmp);
+        int num = k + 1;
+        for (int j = k + 1; j + 8 <= N; j += 8, num = j)
+        {
+            tmp_kj = _mm256_loadu_ps(m[k] + j);
+            tmp_kj = _mm256_div_ps(tmp_kj, tmp_kk);
+            _mm256_storeu_ps(m[k] + j, tmp_kj);
+        }
+        for (int j = num; j < N; j++)
+        {
+            m[k][j] /= m[k][k];
+        }
+        m[k][k] = 1.0;
+        for (int i = k + 1; i < N; i++)
+        {
+            for (int j = k + 1; j < N; j++)
+            {
+                m[i][j] -= m[k][j] * m[i][k]; // 从第i行消去第k行
+            }
+            m[i][k] = 0;
+        }
+    }
+}
+
+// 对第二部分进行AVX并行化
+void parallelAVX2()
+{
+    __m256 tmp_ik, tmp_ij, tmp_kj;
+    for (int k = 0; k < N; k++)
+    {
+        for (int j = k + 1; j < N; j++)
+        {
+            m[k][j] /= m[k][k]; // 将第k行对角线元素变为1
+        }
+        m[k][k] = 1.0;
+        for (int i = k + 1; i < N; i++)
+        {
+            float tmp[8] = { m[i][k], m[i][k], m[i][k], m[i][k], m[i][k], m[i][k], m[i][k], m[i][k] };
+            tmp_ik = _mm256_loadu_ps(tmp);
+            int num = k + 1;
+            for (int j = k + 1; j + 8 <= N; j += 8, num = j)
+            {
+                tmp_ij = _mm256_loadu_ps(m[i] + j);
+                tmp_kj = _mm256_loadu_ps(m[k] + j);
+                tmp_kj = _mm256_mul_ps(tmp_kj, tmp_ik);
+                tmp_ij = _mm256_sub_ps(tmp_ij, tmp_kj);
+                _mm256_storeu_ps(m[i] + j, tmp_ij);
+            }
+            for (int j = num; j < N; j++)
+            {
+                m[i][j] -= m[k][j] * m[i][k];
+            }
+            m[i][k] = 0;
+        }
+    }
+}
+
+// 对AVX两个部分进行并行化
+void parallelAVXAll()
+{
+    __m256 tmp_kk, tmp_kj, tmp_ik, tmp_ij;
+    for (int k = 0; k < N; k++)
+    {
+        float tmp1[8] = { m[k][k], m[k][k], m[k][k], m[k][k], m[k][k], m[k][k], m[k][k], m[k][k] };
+        tmp_kk = _mm256_loadu_ps(tmp1);
+        int num1 = k + 1;
+        for (int j = k + 1; j + 8 <= N; j += 8, num1 = j)
+        {
+            tmp_kj = _mm256_loadu_ps(m[k] + j);
+            tmp_kj = _mm256_div_ps(tmp_kj, tmp_kk);
+            _mm256_storeu_ps(m[k] + j, tmp_kj);
+        }
+        for (int j = num1; j < N; j++)
+        {
+            m[k][j] /= m[k][k];
+        }
+        m[k][k] = 1.0;
+        for (int i = k + 1; i < N; i++)
+        {
+            float tmp2[8] = { m[i][k], m[i][k], m[i][k], m[i][k], m[i][k], m[i][k], m[i][k], m[i][k] };
+            tmp_ik = _mm256_loadu_ps(tmp2);
+            int num2 = k + 1;
+            for (int j = k + 1; j + 8 <= N; j += 8, num2 = j)
+            {
+                tmp_ij = _mm256_loadu_ps(m[i] + j);
+                tmp_kj = _mm256_loadu_ps(m[k] + j);
+                tmp_kj = _mm256_mul_ps(tmp_kj, tmp_ik);
+                tmp_ij = _mm256_sub_ps(tmp_ij, tmp_kj);
+                _mm256_storeu_ps(m[i] + j, tmp_ij);
+            }
+            for (int j = num2; j < N; j++)
+            {
+                m[i][j] -= m[k][j] * m[i][k];
+            }
+            m[i][k] = 0;
+        }
+    }
+}
+
+// 对SSE两个部分进行并行化
+void parallel_SSE_Unalign()
+{
+    for (int k = 0; k < N; k++)
+    {
+        float tmp1[4] = { m[k][k], m[k][k], m[k][k], m[k][k] };
+        __m128 tmp_kk = _mm_loadu_ps(tmp1);
+        int rem1 = k + 1;
+        for (int j = k + 1; j + 4 <= N; j += 4, rem1 = j)
+        {
+            __m128 tmp_kj = _mm_loadu_ps(m[k] + j);
+            tmp_kj = _mm_div_ps(tmp_kj, tmp_kk);
+            _mm_storeu_ps(m[k] + j, tmp_kj);
+        }
+        for (int j = rem1; j < N; j++)
+        {
+            m[k][j] /= m[k][k];
+        }
+        m[k][k] = 1.0;
+        for (int i = k + 1; i < N; i++)
+        {
+            float tmp2[4] = { m[i][k], m[i][k], m[i][k], m[i][k] };
+            __m128 tmp_ik = _mm_loadu_ps(tmp2);
+            int rem2 = k + 1;
+            for (int j = k + 1; j + 4 <= N; j += 4, rem2 = j)
+            {
+                __m128 tmp_ij = _mm_loadu_ps(m[i] + j);
+                __m128 tmp_kj = _mm_loadu_ps(m[k] + j);
+                tmp_kj = _mm_mul_ps(tmp_kj, tmp_ik);
+                tmp_ij = _mm_sub_ps(tmp_ij, tmp_kj);
+                _mm_storeu_ps(m[i] + j, tmp_ij);
+            }
+            for (int j = rem2; j < N; j++)
+            {
+                m[i][j] -= m[k][j] * m[i][k];
+            }
+            m[i][k] = 0;
+        }
+    }
+}
+
+void parallel_SSE_Align()
+{
+    for (int k = 0; k < N; k++)
+    {
+        int pre1 = 4 - (k + 1) % 4;
+        for (int j = k + 1; j < k + 1 + pre1; j++)
+        {
+            m[k][j] /= m[k][k];
+        }
+        float tmp1[4] = { m[k][k], m[k][k], m[k][k], m[k][k] };
+        __m128 tmp_kk = _mm_load_ps(tmp1);
+        int rem1 = pre1 + k + 1;
+        for (int j = pre1 + k + 1; j + 4 <= N; j += 4, rem1 = j)
+        {
+            __m128 tmp_kj = _mm_load_ps(m[k] + j);
+            tmp_kj = _mm_div_ps(tmp_kj, tmp_kk);
+            _mm_store_ps(m[k] + j, tmp_kj);
+        }
+        for (int j = rem1; j < N; j++)
+        {
+            m[k][j] /= m[k][k];
+        }
+        m[k][k] = 1.0;
+        for (int i = k + 1; i < N; i++)
+        {
+            int pre2 = 4 - (k + 1) % 4;
+            for (int j = k + 1; j < k + 1 + pre2; j++)
+            {
+                m[i][j] -= m[k][j] * m[i][k];
+            }
+            float tmp2[4] = { m[i][k], m[i][k], m[i][k], m[i][k] };
+            __m128 tmp_ik = _mm_load_ps(tmp2);
+            int rem2 = pre2 + k + 1;
+            for (int j = pre2 + k + 1; j + 4 <= N; j += 4, rem2 = j)
+            {
+                __m128 tmp_ij = _mm_load_ps(m[i] + j);
+                __m128 tmp_kj = _mm_load_ps(m[k] + j);
+                tmp_kj = _mm_mul_ps(tmp_kj, tmp_ik);
+                tmp_ij = _mm_sub_ps(tmp_ij, tmp_kj);
+                _mm_store_ps(m[i] + j, tmp_ij);
+            }
+            for (int j = rem2; j < N; j++)
+            {
+                m[i][j] -= m[k][j] * m[i][k];
+            }
+            m[i][k] = 0;
+        }
+    }
+}
+
+void Gauss_cache()
+{
+    for (int i = 0; i < N; i++)
+    {
+        for (int j = 0; j < N; j++)
+        {
+            m_i[j][i] = m[i][j];
+            m[i][j] = 0;
+        }
+    }
+    for (int k = 0; k < N; k++)
+    {
+        for (int j = k + 1; j < N; j++)
+        {
+            m[k][j] /= m[k][k]; 
+        }
+        m[k][k] = 1.0;
+        for (int i = k + 1; i < N; i++)
+        {
+            for (int j = k + 1; j < N; j++)
+            {
+                m[i][j] -= m[k][j] * m_i[k][i]; 
+            }
+            m[i][k] = 0;
+        }
+    }
+}
+
+void parallel_SSE_cache()
+{
+    __m128 tmp_kk, tmp_kj, tmp_ik, tmp_ij;
+
+    for (int i = 0; i < N; i++)
+    {
+        for (int j = 0; j < N; j++)
+        {
+            m_i[j][i] = m[i][j];
+            m[i][j] = 0;
+        }
+    }
+
+    for (int k = 0; k < N; k++)
+    {
+      
+        float pivot = m[k][k];
+        tmp_kk = _mm_set1_ps(pivot);  
+
+        int j = k + 1;
+        for (; j + 4 <= N; j += 4)
+        {
+            tmp_kj = _mm_loadu_ps(m[k] + j);
+            tmp_kj = _mm_div_ps(tmp_kj, tmp_kk);
+            _mm_storeu_ps(m[k] + j, tmp_kj);
+        }
+        for (; j < N; j++)
+        {
+            m[k][j] /= pivot;
+        }
+        m[k][k] = 1.0f;
+
+        for (int i = k + 1; i < N; i++)
+        {
+
+            float factor = m_i[k][i];
+            if (factor == 0.0f) continue;
+
+            tmp_ik = _mm_set1_ps(factor);
+
+            j = k + 1;
+            for (; j + 4 <= N; j += 4)
+            {
+                tmp_ij = _mm_loadu_ps(m[i] + j);
+                tmp_kj = _mm_loadu_ps(m[k] + j);
+                tmp_kj = _mm_mul_ps(tmp_kj, tmp_ik);
+                tmp_ij = _mm_sub_ps(tmp_ij, tmp_kj);
+                _mm_storeu_ps(m[i] + j, tmp_ij);
+            }
+            for (; j < N; j++)
+            {
+                m[i][j] -= m[k][j] * factor;
+            }
+            m[i][k] = 0.0f;
+        }
+    }
+}
+
+void SimpleGaussOptimized() {
+    for (int k = 0; k < N; k++) {
+        float pivot = m[k][k];
+
+        // 提示：这个循环可以向量化
+#pragma GCC ivdep  // 忽略向量依赖
+#pragma GCC vectorize enable
+#pragma GCC unroll 4
+        for (int j = k + 1; j < N; j++) {
+            m[k][j] /= pivot;
+        }
+        m[k][k] = 1.0f;
+
+        for (int i = k + 1; i < N; i++) {
+            float factor = m[i][k];
+            if (factor == 0.0f) continue;
+
+            // 提示：这个循环自动向量化
+#pragma GCC ivdep
+#pragma GCC vectorize enable
+#pragma GCC unroll 4
+            for (int j = k + 1; j < N; j++) {
+                m[i][j] -= m[k][j] * factor;
+            }
+            m[i][k] = 0.0f;
+        }
+    }
+}
+
+int main()
+{
+    long long begin, end, freq;
+    double t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0, t6 = 0, t7 = 0;
+    double t8 = 0, t9 = 0, t10 = 0, t11 = 0, t12 = 0, t13 = 0, t14 = 0;
+    double t15 = 0;
+    QueryPerformanceFrequency((LARGE_INTEGER*)&freq);
+
+    // 对串行算法进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        SimpleGauss();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t1 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << " SimpleGauss:  " << t1 / times << "ms" << endl;
+    // 对第一部分SSE并行化进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        parallelSSE1();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t2 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << "  SSE_Part1:  " << t2 / times << "ms" << endl;
+    // 对第二部分SSE并行化进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        parallelSSE2();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t3 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << "  SSE_Part2:  " << t3 / times << "ms" << endl;
+    // 对SSE两个部分并行化进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        parallelSSEAll();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t4 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << "  SSE_All_Part:  " << t4 / times << "ms" << endl;
+    // 对第一部分AVX并行化进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        parallelAVX1();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t5 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << "  AVX_Part1:  " << t5 / times << "ms" << endl;
+    // 对第二部分AVX并行化进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        parallelAVX2();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t6 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << "  AVX_Part2:  " << t6 / times << "ms" << endl;
+    // 对AVX两个部分并行化进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        parallelAVXAll();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t7 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << "  AVX_All_Part:  " << t7 / times << "ms" << endl;
+
+    // 对串行算法进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        SimpleGauss();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t8 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << " SimpleGauss:  " << t8 / times << "ms" << endl;
+    // 对SSE两个部分（不对齐）并行化进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        parallel_SSE_Unalign();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t9 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << "  SSE_All_Part_Unalign:  " << t9 / times << "ms" << endl;
+
+    // 对SSE两个部分（对齐，静态）并行化进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        parallel_SSE_Align();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t10 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << "  SSE_All_Part_Align:  " << t10 / times << "ms" << endl;
+    
+    // 对未 cache 优化串行算法进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        SimpleGauss();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t11 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << " SimpleGauss Uncache:  " << t11 / times << "ms" << endl;
+    // 对 cache 优化串行算法进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        Gauss_cache();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t12 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << " SimpleGauss Cache:  " << t12 / times << "ms" << endl;
+    // 对未 cache 优化并行算法进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        parallelSSEAll();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t13 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << " parallel Uncache:  " << t13 / times << "ms" << endl;
+    // 对 cache 优化并行算法进行时间测试
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        parallel_SSE_cache();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t14 += (end - begin) * 1000.0 / freq;
+    }
+    cout << "n=" << N << " parallel Cache:  " << t14 / times << "ms" << endl;
+
+    for (int i = 0; i < times; i++)
+    {
+        examples();
+        QueryPerformanceCounter((LARGE_INTEGER*)&begin);
+        SimpleGaussOptimized();
+        QueryPerformanceCounter((LARGE_INTEGER*)&end);
+        t15 += (end - begin) * 1000.0 / freq;
+    }
+ //   cout << "n=" << N << " SimpleGaussOptimized:  " << t15 / times << "ms" << endl;
+
+    cin.get();
+    return 0;
+}

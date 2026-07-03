@@ -1,0 +1,322 @@
+#include <iostream>
+#include <iomanip>
+#include <string>
+#include <windows.h>
+#include <cstdlib>
+#include <cmath>
+#include <cstring>
+#include <cuda_runtime.h>
+#include<string>
+using namespace std;
+// 初始化矩阵（行对角占优）
+void m_reset(double* m, int N) {
+for (int i = 0; i < N; i++) {
+double row_sum = 0.0;
+for (int j = 0; j < N; j++) {
+if (i == j) {
+m[i * N + j] = 0.0;
+}
+else {
+m[i * N + j] = (double)(rand() % 100) / 10.0;
+row_sum += fabs(m[i * N + j]);
+}
+}
+m[i * N + i] = row_sum + (double)(rand() % 10) / 10.0 + 1.0;
+}
+}
+// 初始化右端向量
+void b_reset(double* b, int N) {
+for (int i = 0; i < N; i++) {
+b[i] = (double)(rand() % 100) / 10.0;
+}
+}
+// 计算最大残差
+double compute_max_residual(double* m, double* b, double* x, int N)
+{
+double max_residual = 0.0;
+for (int i = 0; i < N; i++) {
+double sum = 0.0;
+for (int j = 0; j < N; j++) {
+sum += m[i * N + j] * x[j];
+}
+double residual = fabs(sum - b[i]);
+if (residual > max_residual) max_residual = residual;
+}
+return max_residual;
+}
+// ==================== 串行版本（带部分选主元）
+====================
+void Gaussian_Elimination_Serial(double* A, double* B, double* X, int
+N) {
+for (int k = 0; k < N; k++) {
+// 部分选主元
+int pivot = k;
+double max_val = fabs(A[k * N + k]);
+for (int i = k + 1; i < N; i++) {
+if (fabs(A[i * N + k]) > max_val) {
+max_val = fabs(A[i * N + k]);
+pivot = i;
+}
+}
+if (pivot != k) {
+for (int j = 0; j < N; j++) swap(A[k * N + j], A[pivot * N +
+j]);
+swap(B[k], B[pivot]);
+}
+double pivot_val = A[k * N + k];
+for (int i = k + 1; i < N; i++) {
+double factor = A[i * N + k] / pivot_val;
+for (int j = k + 1; j < N; j++) {
+A[i * N + j] -= factor * A[k * N + j];
+}
+B[i] -= factor * B[k];
+A[i * N + k] = 0.0;
+}
+}
+// 回代
+X[N - 1] = B[N - 1] / A[(N - 1) * N + (N - 1)];
+for (int i = N - 2; i >= 0; i--) {
+double sum = B[i];
+for (int j = i + 1; j < N; j++) sum -= A[i * N + j] * X[j];
+X[i] = sum / A[i * N + i];
+}
+}
+// ==================== GPU 核函数
+====================
+// 选主元（单线程，避免并行归约非 2 幂问题）
+__global__ void find_pivot_kernel(double* A, int k, int N, int* pivot) {
+if (threadIdx.x == 0) {
+int max_row = k;
+double max_val = fabs(A[k * N + k]);
+for (int i = k + 1; i < N; i++) {
+double val = fabs(A[i * N + k]);
+if (val > max_val) {
+max_val = val;
+max_row = i;
+}
+}
+*pivot = max_row;
+}
+}
+// 交换两行（矩阵 + B）
+__global__ void swap_rows_kernel(double* A, double* B, int row1, int
+row2, int N) {
+int col = threadIdx.x + blockIdx.x * blockDim.x;
+if (col >= N) return;
+double temp = A[row1 * N + col];
+A[row1 * N + col] = A[row2 * N + col];
+A[row2 * N + col] = temp;
+if (blockIdx.x == 0 && threadIdx.x == 0) {
+double temp_b = B[row1];
+B[row1] = B[row2];
+B[row2] = temp_b;
+}
+}
+// 消去核函数（直接使用主元值，不归一化）
+__global__ void elimination_kernel(double* A, double* B, int k, int N) {
+int row = k + 1 + blockIdx.x;
+if (row >= N) return;                    // 整块线程一起退出
+double pivot_val = A[k * N + k];         // 主元值
+double factor = A[row * N + k] / pivot_val;
+// 更新矩阵行（各线程处理不同列）
+for (int col = k + 1 + threadIdx.x; col < N; col += blockDim.x) {
+A[row * N + col] -= factor * A[k * N + col];
+}
+// 更新 B[row] 并清零 A[row][k]（仅线程 0 写入，无需同步）
+if (threadIdx.x == 0) {
+B[row] -= factor * B[k];
+A[row * N + k] = 0.0;
+}
+}
+// ==================== GPU 主函数
+====================
+void Gaussian_Elimination_GPU(double* A, double* B, double* X, int
+N) {
+double* d_A, * d_B;
+int* d_pivot;
+size_t size_A = N * N * sizeof(double);
+size_t size_B = N * sizeof(double);
+cudaMalloc(&d_A, size_A);
+cudaMalloc(&d_B, size_B);
+cudaMalloc(&d_pivot, sizeof(int));
+cudaMemcpy(d_A, A, size_A, cudaMemcpyHostToDevice);
+cudaMemcpy(d_B, B, size_B, cudaMemcpyHostToDevice);
+int threads_per_block = 256;
+int blocks_per_grid = (N + threads_per_block - 1) /
+threads_per_block;
+for (int k = 0; k < N; k++) {
+// 1. 选主元（单线程）
+find_pivot_kernel << <1, 1 >> > (d_A, k, N, d_pivot);
+cudaDeviceSynchronize();
+int pivot;
+cudaMemcpy(&pivot, d_pivot, sizeof(int),
+cudaMemcpyDeviceToHost);
+// 2. 需要时交换行
+if (pivot != k) {
+int swap_blocks = (N + threads_per_block - 1) /
+threads_per_block;
+swap_rows_kernel << <swap_blocks,
+threads_per_block >> > (d_A, d_B, k, pivot, N);
+cudaDeviceSynchronize();
+}
+// 3. 消去（不做归一化）
+int elimination_blocks = N - k - 1;
+if (elimination_blocks > 0) {
+elimination_kernel << <elimination_blocks,
+threads_per_block >> > (d_A, d_B, k, N);
+cudaDeviceSynchronize();
+}
+}
+// 拷贝结果回主机
+cudaMemcpy(A, d_A, size_A, cudaMemcpyDeviceToHost);
+cudaMemcpy(B, d_B, size_B, cudaMemcpyDeviceToHost);
+// 回代（使用未归一化的 A 和 B）
+X[N - 1] = B[N - 1] / A[(N - 1) * N + (N - 1)];
+for (int i = N - 2; i >= 0; i--) {
+double sum = B[i];
+for (int j = i + 1; j < N; j++) sum -= A[i * N + j] * X[j];
+X[i] = sum / A[i * N + i];
+}
+cudaFree(d_A);
+cudaFree(d_B);
+cudaFree(d_pivot);
+}
+// ==================== 主函数测试
+====================
+int main() {
+int sizes[] = { 256, 512, 1024 };
+LARGE_INTEGER frequency, start, end;
+QueryPerformanceFrequency(&frequency);
+// 设置随机种子以保证可重复性
+srand(12345);
+// 存储结果用于对比
+struct Result {
+int N;
+double serial_time;
+double serial_residual;
+double gpu_time;
+double gpu_residual;
+double speedup;
+} results[3];
+// ==================== 串行版本测试
+====================
+cout << "\n";
+cout << "
+串行版本 (Serial)
+\n";
+cout << left << setw(16) << "矩阵规模"
+<< right << setw(24) << "运行时间(秒)"
+<< right << setw(28) << "最大残差" << endl;
+cout << "--------------------------------------------------------------
+------------------\n";
+for (int idx = 0; idx < 3; idx++) {
+int N = sizes[idx];
+double* m = new double[N * N];
+double* b = new double[N];
+double* x = new double[N];
+double* A = new double[N * N];
+double* B = new double[N];
+m_reset(m, N);
+b_reset(b, N);
+memcpy(A, m, sizeof(double) * N * N);
+memcpy(B, b, sizeof(double) * N);
+QueryPerformanceCounter(&start);
+Gaussian_Elimination_Serial(A, B, x, N);
+QueryPerformanceCounter(&end);
+double elapsed_time = (double)(end.QuadPart -
+start.QuadPart) / frequency.QuadPart;
+double max_residual = compute_max_residual(m, b, x, N);
+results[idx].N = N;
+results[idx].serial_time = elapsed_time;
+results[idx].serial_residual = max_residual;
+cout << left << setw(16) << N
+<< right << setw(24) << fixed << setprecision(6) <<
+elapsed_time
+<< right << setw(28) << scientific << setprecision(6) <<
+max_residual << endl;
+delete[] m;
+delete[] b;
+delete[] x;
+delete[] A;
+delete[] B;
+}
+// ==================== GPU 版本测试
+====================
+cout << "                               GPU 版本 (CUDA)
+\n";
+cout << left << setw(16) << "矩阵规模"
+<< right << setw(24) << "运行时间(秒)"
+<< right << setw(28) << "最大残差" << endl;
+cout << "--------------------------------------------------------------
+------------------\n";
+for (int idx = 0; idx < 3; idx++) {
+int N = sizes[idx];
+double* m = new double[N * N];
+double* b = new double[N];
+double* x = new double[N];
+double* A = new double[N * N];
+double* B = new double[N];
+m_reset(m, N);
+b_reset(b, N);
+memcpy(A, m, sizeof(double) * N * N);
+memcpy(B, b, sizeof(double) * N);
+QueryPerformanceCounter(&start);
+Gaussian_Elimination_GPU(A, B, x, N);
+QueryPerformanceCounter(&end);
+double elapsed_time = (double)(end.QuadPart -
+start.QuadPart) / frequency.QuadPart;
+double max_residual = compute_max_residual(m, b, x, N);
+results[idx].gpu_time = elapsed_time;
+results[idx].gpu_residual = max_residual;
+results[idx].speedup = results[idx].serial_time / elapsed_time;
+cout << left << setw(16) << N
+<< right << setw(24) << fixed << setprecision(6) <<
+elapsed_time
+<< right << setw(28) << scientific << setprecision(6) <<
+max_residual << endl;
+delete[] m;
+delete[] b;
+delete[] x;
+delete[] A;
+delete[] B;
+}
+// ==================== 性能对比表
+====================
+cout << "
+性能对比汇总表
+\n";
+cout << left << setw(12) << "矩阵规模"
+<< right << setw(18) << "串行时间(s)"
+<< right << setw(18) << "GPU 时间(s)"
+<< right << setw(14) << "加速比"
+<< right << setw(18) << "串行残差"
+<< right << setw(18) << "GPU 残差" << endl;
+cout << "--------------------------------------------------------------
+------------------\n";
+for (int idx = 0; idx < 3; idx++) {
+cout << left << setw(12) << results[idx].N
+<< right << setw(18) << fixed << setprecision(6) <<
+results[idx].serial_time
+<< right << setw(18) << fixed << setprecision(6) <<
+results[idx].gpu_time
+<< right << setw(14) << fixed << setprecision(2) <<
+results[idx].speedup << "x"
+<< right << setw(18) << scientific << setprecision(6) <<
+results[idx].serial_residual
+<< right << setw(18) << scientific << setprecision(6) <<
+results[idx].gpu_residual << endl;
+}
+// 额外输出加速比分析
+cout << "\n 加速比分析\n";
+for (int idx = 0; idx < 3; idx++) {
+cout << " 规模 " << setw(4) << results[idx].N
+<< " : GPU 加速了 " << fixed << setprecision(2) <<
+results[idx].speedup << " 倍";
+if (results[idx].speedup > 10) cout << " 显著加速";
+else if (results[idx].speedup > 2) cout << " 有效加速";
+else if (results[idx].speedup > 0.8) cout << " 性能相近";
+else cout << " GPU 未充分利用";
+cout << endl;
+}
+return 0;
+}
